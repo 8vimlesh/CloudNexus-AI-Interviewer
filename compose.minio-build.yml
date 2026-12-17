@@ -1,0 +1,8 @@
+services:
+  minio:
+    image: cloudnexus-minio:local
+    build:
+      context: .
+      dockerfile: Minio.Dockerfile
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9000/minio/health/live"]
