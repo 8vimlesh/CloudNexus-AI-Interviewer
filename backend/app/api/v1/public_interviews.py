@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+import logging
 from uuid import UUID
 from fastapi import APIRouter, HTTPException
 from pydantic import Field, StrictBool
@@ -20,6 +21,7 @@ from app.repositories.resumes import worker_engine
 from app.schemas.hiring import Input
 
 router = APIRouter(prefix="/public/interviews/{token}", tags=["Candidate portal"])
+logger = logging.getLogger(__name__)
 
 
 class Consent(Input):
@@ -30,6 +32,7 @@ class Consent(Input):
 class Answer(Input):
     question_id: UUID
     answer: str = Field(max_length=16000)
+
 
 def consent_policy_version():
     return "v2-audio-storage" if settings.store_interview_audio else "v1"
@@ -42,27 +45,27 @@ def window_closed(item, now):
     )
 
 
-def lookup(db, token, *, allow_expired_active=False):
+def lookup(db, token, *, allow_expired_active=False, allow_before_start=False):
     item = db.scalar(
         select(Interview)
         .where(Interview.token_hash == hash_interview_token(token))
         .with_for_update()
     )
     now = datetime.now(UTC)
-    if not item or item.interview_status not in ("scheduled", "in_progress", "completed"):
+    if not item:
         raise HTTPException(404, "Invalid invitation")
-    if item.interview_status == "completed":
-        return item
+    if item.interview_status in ("completed", "cancelled", "expired"):
+        raise HTTPException(410, "This interview link has already been used and is no longer active.")
     if (
         item.interview_status == "scheduled"
-        and not settings.allow_early_interview_start
+        and not (settings.allow_early_interview_start or allow_before_start)
         and now < item.scheduled_at
     ):
         raise HTTPException(403, "Your interview has not started yet.")
     if window_closed(item, now) and not (
         allow_expired_active and item.interview_status == "in_progress"
     ):
-        raise HTTPException(410, "Interview window closed")
+        raise HTTPException(410, "This interview link has already been used and is no longer active.")
     return item
 
 
@@ -104,6 +107,11 @@ def advance(db, item, turn, answer=None):
     try:
         result = build_graph(turn=turn, persist=lambda *_: None).invoke(state)
     except Exception as exc:
+        logger.exception(
+            "Interview graph execution failed (interview_id=%s, turn=%s)",
+            item.id,
+            turn,
+        )
         raise HTTPException(503, "Interview service unavailable. Retry this step.") from exc
     if answer:
         evaluation = result["history"][-1]["evaluation"]
@@ -133,6 +141,8 @@ def advance(db, item, turn, answer=None):
         result["current"] = None
     else:
         item.interview_status = "in_progress"
+        if item.used_at is None:
+            item.used_at = datetime.now(UTC)
         q = result["current"]
         row = InterviewQuestion(
             interview_id=item.id,
@@ -150,7 +160,7 @@ def advance(db, item, turn, answer=None):
 @router.get("/details")
 def details(token: str):
     with Session(worker_engine) as db, db.begin():
-        item = lookup(db, token, allow_expired_active=True)
+        item = lookup(db, token, allow_expired_active=True, allow_before_start=True)
         if item.interview_status == "in_progress" and window_closed(item, datetime.now(UTC)):
             return advance(db, item, "finish")
         return public(item)

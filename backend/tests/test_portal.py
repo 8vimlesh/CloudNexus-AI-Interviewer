@@ -40,6 +40,8 @@ def test_portal(staff, monkeypatch, finish, tmp_path):
         public + "consent", json={"ai_consent": True, "recording_consent": True}
     ).raise_for_status()
     first = c.post(public + "start").raise_for_status().json()
+    with Session(db) as session:
+        assert session.get(Interview, item.id).used_at is not None
     assert first == c.get(public + "details").json() and "criteria" not in str(first)
     assert c.post(public + "start").json() == first
     body = dict(question_id=first["question_id"], answer="good")
@@ -64,10 +66,12 @@ def test_portal(staff, monkeypatch, finish, tmp_path):
             session.get(Interview, item.id).token_expiry = now
             session.commit()
         assert c.post(public + "start").raise_for_status().json()["completed"]
-        assert c.post(public + "response", json=body).raise_for_status().json()["completed"]
-        assert c.post(public + "complete").raise_for_status().json()["completed"]
-        assert c.get(public + "details").json()["completed"]
+        assert c.post(public + "response", json=body).status_code == 410
+        assert c.post(public + "complete").status_code == 410
         finish_expired()
+    assert c.get(public + "details").status_code == 410
+    assert c.post(public + "start").status_code == 410
+    assert c.post(public + "response", json=body).status_code == 410
     c.headers["Authorization"] = auth
     assert c.get(path).raise_for_status().json()["report"]["overall_score"] == 90
     data = dict(hr_comments="Checked transcript", overall_score=85, final_status="on_hold")
@@ -121,7 +125,7 @@ def test_early_interview_start_dev_flag(staff, monkeypatch):
 
     public = f"public/interviews/{token}/"
     monkeypatch.setattr(settings, "allow_early_interview_start", False)
-    assert c.get(public + "details").status_code == 403
+    assert c.get(public + "details").status_code == 200
     monkeypatch.setattr(settings, "allow_early_interview_start", True)
     assert c.get(public + "details").json()["status"] == "scheduled"
     c.post(

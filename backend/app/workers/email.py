@@ -20,9 +20,11 @@ def send_interview_email_task(self, interview_id, email_type):
         cancel = email_type == "cancelled"
         if item.interview_status != ("cancelled" if cancel else "scheduled"):
             return
+        local_start = item.scheduled_at.astimezone(ZoneInfo(item.timezone))
         schedule = (
-            f"Interview: {item.scheduled_at.astimezone(ZoneInfo(item.timezone))} "
-            f"({item.timezone}), {item.duration_minutes} minutes."
+            f"Scheduled: {local_start.strftime('%A, %d %B %Y at %I:%M %p')} "
+            f"({item.timezone}, UTC{local_start.strftime('%z')}), "
+            f"duration {item.duration_minutes} minutes."
         )
         body = schedule
         html_body = f"<html><body><p>{escape(schedule)}</p>"
@@ -34,13 +36,22 @@ def send_interview_email_task(self, interview_id, email_type):
                 token, item.token_hash
             ) or item.token_expiry <= datetime.now(UTC):
                 return
-            url = f"{settings.interview_url.rstrip('/')}/{token}"
-            body += f"\nJoin: {url}"
-            html_body += f'<p>Join: <a href="{escape(url, quote=True)}">{escape(url)}</a></p>'
+            url = f"{settings.frontend_base_url.rstrip('/')}/interview/{token}"
+            role = item.application.job_role.title
+            body = (f"Cloud Nexus interview for {role}\n{schedule}\n"
+                    "This link is unique to you and can only be used once. Find a quiet place with a working microphone and speaker.\n"
+                    f"Start Interview: {url}\nNeed to reschedule? Please reply to this email or contact HR.")
+            html_body = (f'<html><body style="font-family:Arial,sans-serif;color:#17332c;max-width:600px;margin:auto;padding:24px">'
+                         f'<h1>Interview for {escape(role)}</h1><p>{escape(schedule)}</p>'
+                         '<p>This link is unique to you and can only be used once. Please find a quiet place and check your microphone and speaker before starting.</p>'
+                         f'<p><a href="{escape(url, quote=True)}" style="display:inline-block;padding:13px 20px;background:#145b48;color:white;border-radius:8px;text-decoration:none">Start Interview →</a></p>'
+                         '<p>Need to reschedule? Please reply to this email or contact HR.</p>'
+                         f'<p>Start: {escape(url)}</p></body></html>')
         else:
             body += "\nThis interview has been cancelled."
             html_body += "<p>This interview has been cancelled.</p>"
-        html_body += "</body></html>"
+        if cancel:
+            html_body += "</body></html>"
         log = EmailLog(
             interview_id=item.id,
             recipient=item.application.candidate.email,

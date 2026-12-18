@@ -26,13 +26,7 @@ def envelope():
 def delivery_provider():
     if cfg.email_provider != "auto":
         return cfg.email_provider
-    if (
-        cfg.smtp_user
-        or cfg.smtp_password.get_secret_value()
-        or cfg.smtp_host != "127.0.0.1"
-        or cfg.smtp_port != 1025
-        or cfg.smtp_tls
-    ):
+    if cfg.smtp_user and cfg.smtp_password.get_secret_value():
         return "smtp"
     return "console"
 
@@ -55,7 +49,7 @@ def send(recipient, subject, body, html_body=None):
         )
         return result["MessageId"]
     message = EmailMessage()
-    message["From"] = cfg.from_email
+    message["From"] = cfg.smtp_from_email or cfg.from_email
     message["To"] = recipient
     message["Subject"] = subject
     message["Message-ID"] = make_msgid()
@@ -84,8 +78,9 @@ def send(recipient, subject, body, html_body=None):
     elif provider == "smtp":
         import ssl
 
+        use_tls = cfg.smtp_use_tls if cfg.smtp_use_tls is not None else cfg.smtp_tls
         with smtplib.SMTP(cfg.smtp_host, cfg.smtp_port, timeout=15) as smtp:
-            if cfg.smtp_tls:
+            if use_tls:
                 smtp.starttls(context=ssl.create_default_context())
             if cfg.smtp_user:
                 smtp.login(cfg.smtp_user, cfg.smtp_password.get_secret_value())

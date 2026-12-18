@@ -6,6 +6,7 @@ from pydantic import Field
 from sqlalchemy.orm import Session
 from app.api.dependencies import Staff
 from app.models import Interview, AuditLog
+from ai_engine.graphs.interview_graph import calculate_scores, _clean_items
 from app.repositories.resumes import worker_engine
 from app.schemas.hiring import Input
 
@@ -52,10 +53,51 @@ def serialize(item):
     )
 
 
+def repair_legacy_report(item):
+    """Fill old null score reports from stored answers without an LLM call."""
+    report = item.feedback_report
+    weights = item.application.job_role.assessment_weights or {"technical": 1.0}
+    assessment = dict(report.skill_assessment or {})
+    previous = assessment.get("scores") or {}
+    needs_scores = report.overall_score is None or set(previous) != set(weights) or any(
+        value is None for value in previous.values()
+    )
+    changed = False
+    if needs_scores:
+        history = (item.interview_plan or {}).get("history") or [
+            {"question": {"competency": question.category},
+             "answer": question.response.answer_text if question.response else "",
+             "evaluation": {"score": question.response.evaluation.score if question.response and question.response.evaluation else None,
+                            "confidence": question.response.evaluation.confidence if question.response and question.response.evaluation else 0,
+                            "evidence": (question.response.evaluation.evidence or {}).get("quotes", []) if question.response and question.response.evaluation else []}}
+            for question in item.questions
+        ]
+        scores, overall, coverage, status = calculate_scores(weights, history)
+        assessment.update(scores=scores, coverage=coverage, score_status=status)
+        report.skill_assessment = assessment
+        if report.overall_score is None or getattr(report, "report_status", "pending_review") != "finalized":
+            report.overall_score = overall
+        changed = True
+    for name in ("strengths", "weaknesses"):
+        current = getattr(report, name) or []
+        cleaned = _clean_items(current)
+        if current != cleaned:
+            setattr(report, name, cleaned)
+            changed = True
+    areas = _clean_items(assessment.get("areas_for_further_assessment") or [], assessment=True)
+    if areas != assessment.get("areas_for_further_assessment"):
+        assessment["areas_for_further_assessment"] = areas
+        report.skill_assessment = assessment
+        changed = True
+    return changed
+
+
 @router.get("")
 def feedback(id: UUID, user: Staff):
-    with Session(worker_engine) as db:
-        return serialize(get(db, id))
+    with Session(worker_engine) as db, db.begin():
+        item = get(db, id)
+        repair_legacy_report(item)
+        return serialize(item)
 
 
 @router.put("/review")

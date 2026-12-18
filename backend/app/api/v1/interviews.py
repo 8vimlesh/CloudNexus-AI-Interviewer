@@ -29,16 +29,16 @@ async def schedule(data: Schedule, user: Staff, svc: Service):
 
 
 @router.get("", response_model=list[InterviewRead])
-async def interviews(svc: Service, application_id: UUID | None = None):
+async def interviews(svc: Service, user: Staff, application_id: UUID | None = None):
     return await svc.list(application_id)
 
 
 @router.get("/{id}", response_model=InterviewRead)
-async def detail(id: UUID, svc: Service):
+async def detail(id: UUID, svc: Service, user: Staff):
     return await svc.get(id)
 
 
-@router.put("/{id}/reschedule", response_model=InterviewRead)
+@router.patch("/{id}/reschedule", response_model=InterviewRead)
 async def reschedule(id: UUID, data: Reschedule, user: Staff, svc: Service):
     return await svc.change(user.id, data, id)
 
@@ -49,7 +49,7 @@ async def cancel(id: UUID, user: Staff, svc: Service):
 
 
 @router.get("/{id}/invitation")
-async def invitation(id: UUID, db: DB):
+async def invitation(id: UUID, db: DB, user: Staff):
     item = await db.get(Interview, id)
     if not item:
         raise HTTPException(404, "Interview not found")
@@ -63,13 +63,15 @@ async def invitation(id: UUID, db: DB):
             token = envelope().decrypt(item.invitation_token_encrypted.encode()).decode()
         except (InvalidToken, UnicodeDecodeError) as exc:
             raise HTTPException(503, "Interview link unavailable") from exc
-        candidate_url = f"{settings.interview_url.rstrip('/')}/{token}"
-    return {"status": log.status if log else "queued", "candidate_url": candidate_url}
+        candidate_url = f"{settings.frontend_base_url.rstrip('/')}/interview/{token}"
+    return {"status": log.status if log else "queued", "candidate_url": candidate_url,
+            "used_at": item.used_at, "link_status": "used" if item.used_at else "unused"}
 
 
 @router.get("/{id}/recordings")
 async def recordings(
     id: UUID,
+    user: Staff,
     db: AsyncSession = Depends(get_db),
     storage: Storage = Depends(get_storage),
 ):

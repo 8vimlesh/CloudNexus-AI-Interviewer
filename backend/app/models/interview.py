@@ -22,6 +22,7 @@ class Interview(Base):
     token_hash: Mapped[str] = mapped_column(String(64), unique=True)
     invitation_token_encrypted: Mapped[str | None] = mapped_column(Text)
     token_expiry: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     interview_status: Mapped[str] = mapped_column(Enum("scheduled", "in_progress", "completed", "cancelled", "expired", name="interviews_interview_status"), server_default="scheduled")
     interview_plan: Mapped[dict] = mapped_column(JSONB, server_default='{}')
 

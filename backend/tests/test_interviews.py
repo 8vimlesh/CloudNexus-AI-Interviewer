@@ -76,12 +76,16 @@ def test_interviews(staff, monkeypatch):
     assert c.get(path).json() == item
     assert c.get("applications/" + aid).json()["status"] == "interview_scheduled"
     task.apply(**messages[0], throw=True)
-    token = send.call_args.args[2].split("/")[-1]
+    assert "Need to reschedule? Please reply to this email or contact HR." in send.call_args.args[2]
+    assert "/reschedule" not in send.call_args.args[2]
+    assert "can only be used once" in send.call_args.args[2]
+    token = send.call_args.args[2].split("Start Interview: ")[1].splitlines()[0].rsplit("/", 1)[-1]
     with Session(db) as session:
         assert verify_interview_token(token, session.get(Interview, item["id"]).token_hash)
-    assert c.put(
+    assert c.patch(
         path + "/reschedule", json={"scheduled_at": (start + timedelta(days=1)).isoformat()}
     ).is_success
+    assert c.put(path + "/reschedule", json={"scheduled_at": (start + timedelta(days=2)).isoformat()}).status_code == 405
     rescheduled_invitation = c.get(path + "/invitation").raise_for_status().json()
     assert rescheduled_invitation["candidate_url"] != invitation["candidate_url"]
     assert rescheduled_invitation["candidate_url"].rsplit("/", 1)[-1] != linked_token
@@ -105,7 +109,7 @@ def test_interviews(staff, monkeypatch):
     assert c.get(path + "/invitation").json()["candidate_url"] is None
     send.side_effect = None
     task.apply(**messages[2], throw=True)
-    assert "Join:" not in send.call_args.args[2]
+    assert "Start Interview:" not in send.call_args.args[2]
     with Session(db) as session:
         assert (
             session.scalar(
@@ -155,5 +159,112 @@ def test_expired_and_unanswered():
     graph.invoke(data, config)
     now[0] += 700
     result = graph.invoke(Command(resume="good"), config)
-    assert result["report"]["overall_score"] is None
+    assert result["report"]["overall_score"] == 82
+    assert result["report"]["skill_assessment"]["score_status"]["communication"] == "not_assessed"
     assert len(result["history"]) == 1
+
+
+def test_score_normalization_and_report_fallbacks():
+    from ai_engine.schemas.evaluation import Evaluation
+    from ai_engine.graphs.interview_graph import calculate_scores, _clean_items
+
+    assert Evaluation(score="7/10", confidence=0.2, evidence=[], reasoning="Limited answer").score == 70
+    assert Evaluation(score="7", confidence=0.2, evidence=[], reasoning="Limited answer").score == 70
+    history = [
+        {"question": {"competency": "problem solving"}, "answer": "", "evaluation": {"score": None, "confidence": 0, "evidence": []}},
+        {"question": {"competency": "technical"}, "answer": "I used Python", "evaluation": {"score": "7/10", "confidence": 0.9, "evidence": ["Python"]}},
+    ]
+    scores, overall, coverage, status = calculate_scores(
+        {"problem_solving": 0.4, "technical": 0.6}, history
+    )
+    assert scores == {"problem_solving": 10, "technical": 70}
+    assert overall == 46
+    assert coverage == 0.6
+    assert status == {"problem_solving": "provisional", "technical": "verified"}
+    assert _clean_items([".,", "project, practical, technical"], assessment=True) == [
+        "Further assessment of Project is recommended",
+        "Further assessment of Practical is recommended",
+        "Further assessment of Technical is recommended",
+    ]
+
+
+def test_old_feedback_report_is_repaired_from_stored_history():
+    from types import SimpleNamespace
+    from app.api.v1.feedback import repair_legacy_report
+
+    report = SimpleNamespace(
+        overall_score=None,
+        skill_assessment={"scores": {"technical": None}, "areas_for_further_assessment": [".,", "technical, project"]},
+        strengths=[], weaknesses=[".,", "Needs stronger examples., Explain trade-offs"],
+    )
+    item = SimpleNamespace(
+        feedback_report=report,
+        application=SimpleNamespace(job_role=SimpleNamespace(assessment_weights={"technical": 0.6, "project": 0.4})),
+        interview_plan={"history": [{"question": {"competency": "technical"}, "answer": "", "evaluation": {"score": None, "confidence": 0, "evidence": []}}]},
+        questions=[],
+    )
+    assert repair_legacy_report(item)
+    assert report.overall_score == 10
+    assert report.skill_assessment["scores"] == {"technical": 10, "project": 10}
+    assert report.weaknesses == ["Needs stronger examples", "Explain trade-offs"]
+    assert all("_" not in note for note in report.skill_assessment["areas_for_further_assessment"])
+
+
+def test_graph_normalizes_and_falls_back_on_llm_errors():
+    class DriftingLLM:
+        def ask(self, name, schema, data):
+            if name == "interview_planning":
+                return schema(
+                    starting_difficulty="intermediate",
+                    competencies=[
+                        {"competency": "Technical", "minutes": 25, "topics": ["APIs"]},
+                        {"competency": "Problem Solving", "minutes": 20, "topics": ["Graphs"]},
+                    ],
+                )
+            return schema(
+                competency="Wrong Competency",
+                difficulty="advanced",
+                question="Design an API rate limiter.",
+                question_type="open",
+                expected_evaluation_criteria=["clarity"],
+                follow_up_enabled=True,
+            )
+
+    base = dict(
+        interview_id="norm",
+        duration_minutes=30,
+        deadline=10_000_000_000.0,
+        job={
+            "title": "Software Developer",
+            "required_skills": ["Python", "SQL"],
+            "assessment_weights": {"technical": 0.6, "problem_solving": 0.4},
+        },
+        resume={},
+    )
+    normalized = build_graph(DriftingLLM(), persist=Mock(), turn="start").invoke(base)
+    assert sum(g["minutes"] for g in normalized["plan"]["competencies"]) <= 30
+    assert [g["competency"] for g in normalized["plan"]["competencies"]] == [
+        "technical",
+        "problem_solving",
+    ]
+    assert normalized["current"]["competency"] == "technical"
+    assert normalized["current"]["difficulty"] == "intermediate"
+
+    class FailingLLM:
+        def __init__(self):
+            self.calls = 0
+
+        def ask(self, name, schema, data):
+            self.calls += 1
+            raise TimeoutError("Ollama timed out")
+
+    failing = FailingLLM()
+    started = build_graph(failing, persist=Mock(), turn="start").invoke(base)
+    assert failing.calls == 1
+    assert started["plan"]["competencies"]
+    assert started["current"]["question"]
+    started["answer"] = "I built FastAPI services with PostgreSQL."
+    answered = build_graph(failing, persist=Mock(), turn="answer").invoke(started)
+    assert len(answered["history"]) == 1
+    finished = build_graph(failing, persist=Mock(), turn="finish").invoke(answered)
+    assert finished["report"]["recommendation"] == "human review"

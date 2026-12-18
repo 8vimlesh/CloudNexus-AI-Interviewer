@@ -55,6 +55,15 @@ def finish_expired():
     from app.api.v1.public_interviews import advance
     import logging
 
+    with Session(worker_engine) as db, db.begin():
+        scheduled = db.scalars(
+            select(Interview).where(
+                Interview.interview_status == "scheduled", Interview.token_expiry <= func.now()
+            ).with_for_update(skip_locked=True)
+        ).all()
+        for item in scheduled:
+            item.interview_status = "expired"
+
     with Session(worker_engine) as db:
         keys = db.scalars(
             select(Interview.id).where(

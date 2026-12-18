@@ -13,3 +13,4 @@ wheels/
 .pytest_cache/
 celerybeat-schedule*
 sent_emails/
+test-data-backups/
